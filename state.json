@@ -2,6 +2,7 @@
   "known_fingerprints": [
     "9b29081c96bc9cae60b19b4a",
     "d33d00a7d5093a7eaf549397",
+    "8b0c0efd85361cc1607ba1b4",
     "cd2ab396632d0cfb64d278fc",
     "a6e7f6e4ee63ff3ab6a1a1f2",
     "112ba6fc345d1feaf467cc75",
@@ -100,10 +101,9 @@
     "96b436e30256d4bd09d9ac48",
     "f4280d3b0d26c2762d765e38",
     "4d8041da5bcb2d1cb88d22a9",
-    "b607bd8cc7341cce22568bc0",
-    "302ba73bd9fa4c0986131d5b"
+    "b607bd8cc7341cce22568bc0"
   ],
   "last_unread_counter": 0,
-  "last_checked_utc": "2026-11-28T20:16:05+00:00",
+  "last_checked_utc": "2026-11-28T20:21:12+00:00",
   "consecutive_login_failures": 0
 }
