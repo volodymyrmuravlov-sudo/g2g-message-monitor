@@ -2,7 +2,7 @@
   "known_fingerprints": [
     "68f773b4aa7b01c2793f3c87",
     "951a98865e77ff5a45f1772e",
-    "966d86fe859d56d2fe598ddc",
+    "3b4cc5ecfe34be50c6c305ea",
     "8b0c0efd85361cc1607ba1b4",
     "cd2ab396632d0cfb64d278fc",
     "a6e7f6e4ee63ff3ab6a1a1f2",
@@ -104,6 +104,6 @@
     "4d8041da5bcb2d1cb88d22a9"
   ],
   "last_unread_counter": 0,
-  "last_checked_utc": "2026-11-30T12:46:21+00:00",
+  "last_checked_utc": "2026-11-30T12:51:44+00:00",
   "consecutive_login_failures": 0
 }
