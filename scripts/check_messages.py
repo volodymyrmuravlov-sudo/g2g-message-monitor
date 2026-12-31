@@ -142,7 +142,7 @@ def github_update_secret(name: str, value: str) -> bool:
         return False
 
 
-def refresh_g2g_session(current_access_token: str) -> dict | None:
+def refresh_g2g_session(current_access_token: str, cookies: list[dict]) -> dict | None:
     """Call G2G's own token-refresh endpoint (the same one the site itself
     uses when an API call gets a 401) to get a fresh access_token and a
     rotated refresh_token, extending the session without ever needing a
@@ -154,6 +154,14 @@ def refresh_g2g_session(current_access_token: str) -> dict | None:
         print("WARNING: G2G_SESSION_JSON/G2G_USER_ID not set, skipping session refresh")
         return None
     session = json.loads(session_raw)
+    # sls.g2g.com is same-site with www.g2g.com, so a real browser attaches
+    # every .g2g.com-scoped cookie (device id, session id, etc.) to this
+    # call automatically. Our plain requests.post doesn't do that on its
+    # own - forward them explicitly, since the endpoint started 440-ing
+    # bare token-only calls.
+    cookie_header = "; ".join(
+        f"{c['name']}={c['value']}" for c in cookies if c.get("domain", "").endswith("g2g.com")
+    )
 
     for attempt in range(3):
         try:
@@ -182,6 +190,7 @@ def refresh_g2g_session(current_access_token: str) -> dict | None:
                         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                         "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
                     ),
+                    "Cookie": cookie_header,
                 },
                 json={
                     "user_id": G2G_USER_ID,
@@ -338,7 +347,7 @@ def main() -> int:
     cookies = parse_cookie_editor_json(cookies_raw)
     local_storage = json.loads(local_storage_raw)
 
-    refreshed = refresh_g2g_session(local_storage.get("accessToken", ""))
+    refreshed = refresh_g2g_session(local_storage.get("accessToken", ""), cookies)
     if refreshed:
         local_storage["accessToken"] = refreshed["access_token"]
         print("DEBUG session refresh: success")
