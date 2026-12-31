@@ -1,27 +1,16 @@
-"""Watch the G2G chat list for new/changed messages and alert via Telegram.
+"""Check the G2G chat list for new/changed messages and alert via Telegram.
 
-Runs as one long-lived session (a single Playwright page left open for
-hours, like a real browser tab) instead of restarting a fresh browser every
-few minutes. This matters because G2G's SPA checks the stored accessToken's
-expiry client-side on every fresh page load/navigation and redirects
-straight to /login if it's stale - before ever getting a chance to run its
-own normal "401 on an API call -> silently refresh" logic. That logic only
-ever fires for a session that's already past the login gate and stays open,
-exactly like a human leaving a tab open. So we do the same: load once, never
-reload, and just keep re-reading the already-rendered DOM.
-
-State (a SHA-256 hash per visible conversation row: name + last message) is
-persisted to state.json in the repo, and committed/pushed periodically
-during the watch (not only at the end) so a crash never loses more than one
-commit interval's worth of progress. Only hashes are stored - never the raw
-message text - since this file lives in git history.
+State (a SHA-256 hash per visible conversation row: name + last message +
+time) is persisted to state.json in the repo, which the workflow commits
+back after every run. Only hashes are stored - never the raw message text -
+since this file lives in git history. Any row whose hash is new or changed
+since the last run means a new message arrived in that conversation -
+regardless of whether G2G moves it to the top of the list.
 """
 import base64
 import hashlib
 import json
 import os
-import random
-import subprocess
 import sys
 import time
 from datetime import datetime, timezone
@@ -39,15 +28,9 @@ INBOX_URL = os.environ.get("G2G_INBOX_URL", "https://www.g2g.com/chat/#/")
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 
+G2G_USER_ID = os.environ.get("G2G_USER_ID")
 GH_PAT_SECRETS = os.environ.get("GH_PAT_SECRETS")
 GITHUB_REPOSITORY = os.environ.get("GITHUB_REPOSITORY")  # "owner/repo", set by Actions
-
-# Keep comfortably under GitHub Actions' 6-hour job limit so the script
-# always has time to exit cleanly (final commit/push) instead of being
-# killed mid-cycle.
-MAX_RUNTIME_SECONDS = int(os.environ.get("G2G_MAX_RUNTIME_SECONDS", str(5 * 3600 + 30 * 60)))
-POLL_INTERVAL_SECONDS = int(os.environ.get("G2G_POLL_INTERVAL_SECONDS", "90"))
-STATE_COMMIT_INTERVAL_SECONDS = int(os.environ.get("G2G_STATE_COMMIT_INTERVAL_SECONDS", "600"))
 
 # Reads every conversation row currently rendered in the G2G chat sidebar.
 # Row structure (confirmed from the live site):
@@ -78,36 +61,6 @@ def save_state(state: dict) -> None:
     STATE_FILE.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
-def commit_and_push_state() -> None:
-    """Commit+push state.json if it changed. Called periodically during a
-    long watch session (not just at the end), so a mid-session crash or a
-    forced job timeout never loses more than one commit interval's worth of
-    already-detected messages. Mirrors the retry-with-rebase logic the
-    workflow's own final "Commit state" step uses, since this is now doing
-    the same job mid-run instead of only once after the process exits."""
-    try:
-        subprocess.run(["git", "add", "state.json"], cwd=REPO_ROOT, check=True)
-        diff = subprocess.run(["git", "diff", "--staged", "--quiet"], cwd=REPO_ROOT)
-        if diff.returncode == 0:
-            return
-        subprocess.run(["git", "commit", "-m", "Update state [skip ci]"], cwd=REPO_ROOT, check=True)
-        for attempt in range(5):
-            push = subprocess.run(["git", "push"], cwd=REPO_ROOT)
-            if push.returncode == 0:
-                print("DEBUG: state committed and pushed")
-                return
-            subprocess.run(["git", "fetch", "origin", "master"], cwd=REPO_ROOT)
-            rebase = subprocess.run(["git", "rebase", "origin/master"], cwd=REPO_ROOT)
-            if rebase.returncode != 0:
-                subprocess.run(["git", "rebase", "--abort"], cwd=REPO_ROOT)
-                print("WARNING: rebase conflict while pushing state, will retry next commit interval")
-                return
-            time.sleep(random.uniform(1, 4))
-        print("WARNING: failed to push state after 5 attempts, will retry next commit interval")
-    except Exception as exc:
-        print(f"WARNING: commit/push of state.json failed: {exc}")
-
-
 def parse_cookie_editor_json(raw: str) -> list[dict]:
     """Convert a Cookie-Editor / EditThisCookie JSON export into Playwright cookie dicts."""
     exported = json.loads(raw)
@@ -136,9 +89,9 @@ def parse_cookie_editor_json(raw: str) -> list[dict]:
 
 def load_cookies(raw: str) -> list[dict]:
     """G2G_COOKIES_JSON holds either a manual Cookie-Editor export (has
-    "expirationDate") or a cookie list we persisted ourselves from a prior
-    session's context.storage_state() (already Playwright-native) - accept
-    either so a manual re-export always keeps working as a fallback."""
+    "expirationDate") or a cookie list persisted from a prior run's own
+    context.storage_state() (already Playwright-native) - accept either so a
+    manual re-export always keeps working as a fallback."""
     parsed = json.loads(raw)
     if parsed and "expirationDate" in parsed[0]:
         return parse_cookie_editor_json(raw)
@@ -200,40 +153,59 @@ def github_update_secret(name: str, value: str) -> bool:
         return False
 
 
-def persist_refreshed_session(context, cookies: list[dict], local_storage: dict) -> None:
-    """G2G's own frontend does whatever session housekeeping it normally
-    does for a long-lived browser tab (including silently calling its own
-    refresh_access when an API call 401s on a stale accessToken) - we never
-    call that endpoint ourselves. Just harvest whatever state the real
-    browser ends up with, from time to time, and persist it back to the
-    GitHub secrets, so a fresh watch session started later (after this job
-    ends) begins from the freshest available state rather than the
-    original export."""
-    try:
-        fresh = context.storage_state()
-    except Exception as exc:
-        print(f"WARNING: failed to read refreshed session state: {exc}")
-        return
+def refresh_g2g_session(current_access_token: str) -> dict | None:
+    """Call G2G's own token-refresh endpoint (the same one the site itself
+    uses when an API call gets a 401) to get a fresh access_token and a
+    rotated refresh_token, extending the session without ever needing a
+    manual cookie/localStorage re-export. Returns the new token payload, or
+    None if the refresh itself failed (caller falls back to the stored,
+    possibly-stale session)."""
+    session_raw = os.environ.get("G2G_SESSION_JSON")
+    if not session_raw or not G2G_USER_ID:
+        print("WARNING: G2G_SESSION_JSON/G2G_USER_ID not set, skipping session refresh")
+        return None
+    session = json.loads(session_raw)
 
-    fresh_cookies = fresh.get("cookies", [])
-    fresh_local_storage = {}
-    for origin in fresh.get("origins", []):
-        if origin.get("origin") == "https://www.g2g.com":
-            fresh_local_storage = {item["name"]: item["value"] for item in origin.get("localStorage", [])}
+    for attempt in range(3):
+        try:
+            resp = requests.post(
+                "https://sls.g2g.com/user/refresh_access",
+                headers={
+                    "Authorization": current_access_token,
+                    "Content-Type": "application/json",
+                    "Origin": "https://www.g2g.com",
+                    "Referer": "https://www.g2g.com/",
+                },
+                json={
+                    "user_id": G2G_USER_ID,
+                    "refresh_token": session["refresh_token"],
+                    "active_device_token": session["active_device_token"],
+                    "long_lived_token": session["long_lived_token"],
+                },
+                timeout=15,
+            )
+            resp.raise_for_status()
+            payload = resp.json()["payload"]
 
-    new_access_token = fresh_local_storage.get("accessToken")
-    if new_access_token and new_access_token != local_storage.get("accessToken"):
-        local_storage["accessToken"] = new_access_token
-        if github_update_secret("G2G_LOCAL_STORAGE_JSON", json.dumps(fresh_local_storage)):
-            print("DEBUG: persisted refreshed accessToken")
+            new_session = {
+                "refresh_token": payload["refresh_token"],
+                "active_device_token": payload["active_device_token"],
+                "long_lived_token": payload["long_lived_token"],
+            }
+            if new_session != session:
+                github_update_secret("G2G_SESSION_JSON", json.dumps(new_session))
 
-    tracked_cookie_names = ("refresh_token", "active_device_token", "long_lived_token")
-    old_by_name = {c["name"]: c["value"] for c in cookies}
-    new_by_name = {c["name"]: c["value"] for c in fresh_cookies}
-    if any(new_by_name.get(n) != old_by_name.get(n) for n in tracked_cookie_names):
-        cookies[:] = fresh_cookies
-        if github_update_secret("G2G_COOKIES_JSON", json.dumps(fresh_cookies)):
-            print("DEBUG: persisted rotated session cookies")
+            return payload
+        except Exception as exc:
+            # G2G's refresh endpoint occasionally answers with a transient
+            # 429/5xx. Retrying a couple of times within the same run avoids
+            # falling back to the stale localStorage access token (which is
+            # always already expired) and firing a false "session expired"
+            # alert for what is really just a few seconds of rate limiting.
+            print(f"WARNING: G2G session refresh attempt {attempt + 1}/3 failed: {exc}")
+            if attempt < 2:
+                time.sleep(5)
+    return None
 
 
 def get_unread_counter(page) -> int | None:
@@ -351,56 +323,104 @@ def is_system_row(row: dict) -> bool:
     return any(marker in preview for marker in SYSTEM_ROW_TEXT_MARKERS)
 
 
-def scrape_page(page) -> tuple[int | None, list[dict]]:
-    counter = get_unread_counter(page)
-    try:
-        page.wait_for_selector(".g-channel-item--main", timeout=20000)
-        rows = get_conversation_rows(page)
-    except Exception:
-        rows = []
-        print("WARNING: conversation rows not found on page")
-    return counter, rows
+def main() -> int:
+    cookies_raw = os.environ.get("G2G_COOKIES_JSON")
+    local_storage_raw = os.environ.get("G2G_LOCAL_STORAGE_JSON")
+    if not cookies_raw or not local_storage_raw:
+        print("G2G_COOKIES_JSON / G2G_LOCAL_STORAGE_JSON secret is not set.", file=sys.stderr)
+        return 1
 
+    cookies = load_cookies(cookies_raw)
+    local_storage = json.loads(local_storage_raw)
 
-def run_poll_cycle(page, state: dict, known: set, last_counter: int) -> tuple[set, int, bool]:
-    """One scrape-and-alert pass over the already-rendered, already-open
-    page. Returns the updated (known_fingerprints, last_unread_counter,
-    login_detected) - the caller breaks out of the watch loop and runs its
-    normal session-failure handling when login_detected is true."""
-    counter, rows = scrape_page(page)
+    refreshed = refresh_g2g_session(local_storage.get("accessToken", ""))
+    if refreshed:
+        local_storage["accessToken"] = refreshed["access_token"]
+        print("DEBUG session refresh: success")
+    else:
+        print("DEBUG session refresh: failed, using stored session as-is")
+
+    storage_state = build_storage_state(cookies, json.dumps(local_storage))
+    state = load_state()
+    known = set(state.get("known_fingerprints", []))
+    last_counter = state.get("last_unread_counter", 0)
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        # Pin the UI language to Ukrainian - without this, a fresh browser
+        # context sometimes renders G2G in English instead (matching the
+        # account's g2g_regional cookie), which made every row's text look
+        # "changed" between runs and triggered false new-message alerts.
+        context = browser.new_context(
+            storage_state=storage_state,
+            locale="uk-UA",
+            extra_http_headers={"Accept-Language": "uk-UA,uk;q=0.9"},
+        )
+        page = context.new_page()
+        page.goto(INBOX_URL, timeout=45000)
+        page.wait_for_timeout(3000)
+        # When the stored session is actually invalid, G2G doesn't always
+        # redirect immediately - it renders the chat shell first, then an
+        # async auth check kicks in and navigates to /login a moment later.
+        # Give that a chance to finish before trusting page.url, and never
+        # let a mid-navigation read (which blows up with "Execution context
+        # was destroyed") crash the whole run before we get to alert.
+        try:
+            page.wait_for_load_state("networkidle", timeout=10000)
+        except Exception:
+            pass
+
+        current_url = page.url
+        print(f"DEBUG landed on: {current_url}")
+        try:
+            print(f"DEBUG title: {page.title()}")
+        except Exception as exc:
+            print(f"DEBUG title unavailable: {exc}")
+
+        if "login" in current_url.lower() or "sign" in current_url.lower():
+            browser.close()
+            # Only alert once this has happened on two runs in a row (~10
+            # minutes) - a single redirect is almost always a transient
+            # hiccup (e.g. G2G rate-limiting the refresh_access call for a
+            # few seconds) that resolves itself on the very next run, and
+            # alerting on it just causes unnecessary panic.
+            failures = state.get("consecutive_login_failures", 0) + 1
+            state["consecutive_login_failures"] = failures
+            save_state(state)
+            if failures >= 2:
+                send_telegram(
+                    "⚠️ G2G monitor: сессия истекла (редирект на страницу входа), "
+                    f"не восстановилась за {failures} запусков подряд. "
+                    "Нужно обновить cookies и localStorage в GitHub Secrets."
+                )
+            return 1
+
+        state["consecutive_login_failures"] = 0
+
+        counter = get_unread_counter(page)
+        print(f"DEBUG chatUnread counter: {counter}")
+
+        try:
+            page.wait_for_selector(".g-channel-item--main", timeout=20000)
+            rows = get_conversation_rows(page)
+        except Exception:
+            rows = []
+            print("WARNING: conversation rows not found on page")
+
+        browser.close()
+
     current_fps = {fingerprint(r): r for r in rows}
     changed_fps = set(current_fps) - known if rows else set()
+    # Skip rows whose last message is one you sent yourself (e.g. replied
+    # directly in G2G), and G2G's own system/admin rows (blocked-user
+    # notices, account status, the admin welcome message) - neither is a
+    # real incoming buyer message worth alerting on.
     new_fps = {
         fp for fp in changed_fps
         if not last_message_is_own(current_fps[fp]) and not is_system_row(current_fps[fp])
     }
+
     counter_increased = counter is not None and counter > last_counter
-
-    if counter_increased and not new_fps and rows:
-        # G2G's own unread counter ticked up but nothing in the already-open
-        # page's DOM changed - since we deliberately never reload during a
-        # normal cycle (reloading re-triggers the SPA's client-side token
-        # expiry check and risks a false "session expired"), the sidebar may
-        # simply not be live-updating in place. Reload once to double-check
-        # with fresh content before concluding there's nothing to report.
-        print("DEBUG: counter increased but no new row detected - reloading once to double-check")
-        try:
-            page.reload(timeout=45000)
-            page.wait_for_load_state("networkidle", timeout=15000)
-        except Exception:
-            pass
-        page.wait_for_timeout(2000)
-        if "login" in page.url.lower() or "sign" in page.url.lower():
-            return known, last_counter, True
-        counter, rows = scrape_page(page)
-        current_fps = {fingerprint(r): r for r in rows}
-        changed_fps = set(current_fps) - known if rows else set()
-        new_fps = {
-            fp for fp in changed_fps
-            if not last_message_is_own(current_fps[fp]) and not is_system_row(current_fps[fp])
-        }
-        counter_increased = counter is not None and counter > last_counter
-
     # Only fall back to the counter when rows couldn't be scraped at all -
     # G2G's own unread counter also goes up for admin/ad broadcasts (e.g.
     # the weekly "Dear Seller, we have added..." message), which is_system_row
@@ -409,7 +429,7 @@ def run_poll_cycle(page, state: dict, known: set, last_counter: int) -> tuple[se
     alert_trigger = bool(new_fps) or (counter_increased and not rows)
 
     print(
-        f"DEBUG chatUnread counter: {counter}. Rows seen: {len(rows)}, changed: {len(changed_fps)}, "
+        f"Rows seen: {len(rows)}, changed: {len(changed_fps)}, "
         f"new (excluding own replies): {len(new_fps)}, counter increased: {counter_increased}"
     )
 
@@ -427,107 +447,12 @@ def run_poll_cycle(page, state: dict, known: set, last_counter: int) -> tuple[se
         body = "\n\n".join(lines) if lines else INBOX_URL
         send_telegram(f"{header}\n\n{body}")
 
-    if rows:
-        known = set(current_fps.keys())
-        state["known_fingerprints"] = list(known)
+    state["known_fingerprints"] = list(current_fps.keys()) if rows else state.get("known_fingerprints", [])
     if counter is not None:
-        last_counter = counter
         state["last_unread_counter"] = counter
     state["last_checked_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     save_state(state)
-    return known, last_counter, False
-
-
-def main() -> int:
-    cookies_raw = os.environ.get("G2G_COOKIES_JSON")
-    local_storage_raw = os.environ.get("G2G_LOCAL_STORAGE_JSON")
-    if not cookies_raw or not local_storage_raw:
-        print("G2G_COOKIES_JSON / G2G_LOCAL_STORAGE_JSON secret is not set.", file=sys.stderr)
-        return 1
-
-    cookies = load_cookies(cookies_raw)
-    local_storage = json.loads(local_storage_raw)
-
-    storage_state = build_storage_state(cookies, json.dumps(local_storage))
-    state = load_state()
-    known = set(state.get("known_fingerprints", []))
-    last_counter = state.get("last_unread_counter", 0)
-
-    start_time = time.monotonic()
-    last_commit_time = start_time
-
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        # Pin the UI language to Ukrainian - without this, a fresh browser
-        # context sometimes renders G2G in English instead (matching the
-        # account's g2g_regional cookie), which made every row's text look
-        # "changed" between runs and triggered false new-message alerts.
-        context = browser.new_context(
-            storage_state=storage_state,
-            locale="uk-UA",
-            extra_http_headers={"Accept-Language": "uk-UA,uk;q=0.9"},
-        )
-        page = context.new_page()
-        page.goto(INBOX_URL, timeout=45000)
-        page.wait_for_timeout(3000)
-        try:
-            page.wait_for_load_state("networkidle", timeout=15000)
-        except Exception:
-            pass
-        page.wait_for_timeout(2000)
-
-        print(f"DEBUG landed on: {page.url}")
-        try:
-            print(f"DEBUG title: {page.title()}")
-        except Exception as exc:
-            print(f"DEBUG title unavailable: {exc}")
-
-        def handle_login_failure() -> None:
-            # Only alert once this has happened on two watch sessions in a
-            # row - a single occurrence is almost always a transient hiccup
-            # that resolves itself on the very next session, and alerting on
-            # it just causes unnecessary panic.
-            failures = state.get("consecutive_login_failures", 0) + 1
-            state["consecutive_login_failures"] = failures
-            save_state(state)
-            if failures >= 2:
-                send_telegram(
-                    "⚠️ G2G monitor: сессия истекла (редирект на страницу входа), "
-                    f"не восстановилась за {failures} запусков подряд. "
-                    "Нужно обновить cookies и localStorage в GitHub Secrets."
-                )
-
-        exit_code = 0
-        while True:
-            current_url = page.url
-            if "login" in current_url.lower() or "sign" in current_url.lower():
-                handle_login_failure()
-                exit_code = 1
-                break
-
-            state["consecutive_login_failures"] = 0
-            known, last_counter, login_detected = run_poll_cycle(page, state, known, last_counter)
-            if login_detected:
-                handle_login_failure()
-                exit_code = 1
-                break
-
-            if time.monotonic() - last_commit_time > STATE_COMMIT_INTERVAL_SECONDS:
-                persist_refreshed_session(context, cookies, local_storage)
-                commit_and_push_state()
-                last_commit_time = time.monotonic()
-
-            if time.monotonic() - start_time > MAX_RUNTIME_SECONDS:
-                print("DEBUG: max watch-session runtime reached, ending cleanly")
-                break
-
-            time.sleep(POLL_INTERVAL_SECONDS)
-
-        persist_refreshed_session(context, cookies, local_storage)
-        browser.close()
-
-    commit_and_push_state()
-    return exit_code
+    return 0
 
 
 if __name__ == "__main__":
