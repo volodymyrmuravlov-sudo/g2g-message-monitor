@@ -49,9 +49,6 @@ jobs:
           G2G_INBOX_URL: ${{ vars.G2G_INBOX_URL }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          G2G_MAX_RUNTIME_SECONDS: "1500"
-          G2G_POLL_INTERVAL_SECONDS: "60"
-          G2G_STATE_COMMIT_INTERVAL_SECONDS: "300"
         run: python scripts/check_messages.py
 
       - name: Commit state

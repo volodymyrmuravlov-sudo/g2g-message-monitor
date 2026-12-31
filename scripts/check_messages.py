@@ -335,6 +335,8 @@ SYSTEM_ROW_TEXT_MARKERS = (
     "welcome!",
     "dear seller,",  # G2G Адмін's recurring weekly promo broadcast (e.g. "we have added the below games")
     "шановн",  # Ukrainian-rendered variants of the same "Dear Seller/Customer, ..." admin broadcast prefix
+    "top-selling offers",  # G2G's own "listing recommendations" bot spam, sent from randomized-looking usernames
+    "you're not listing yet",
 )
 
 
