@@ -346,11 +346,25 @@ def main() -> int:
         page = context.new_page()
         page.goto(INBOX_URL, timeout=45000)
         page.wait_for_timeout(3000)
+        # When the stored session is actually invalid, G2G doesn't always
+        # redirect immediately - it renders the chat shell first, then an
+        # async auth check kicks in and navigates to /login a moment later.
+        # Give that a chance to finish before trusting page.url, and never
+        # let a mid-navigation read (which blows up with "Execution context
+        # was destroyed") crash the whole run before we get to alert.
+        try:
+            page.wait_for_load_state("networkidle", timeout=10000)
+        except Exception:
+            pass
 
-        print(f"DEBUG landed on: {page.url}")
-        print(f"DEBUG title: {page.title()}")
+        current_url = page.url
+        print(f"DEBUG landed on: {current_url}")
+        try:
+            print(f"DEBUG title: {page.title()}")
+        except Exception as exc:
+            print(f"DEBUG title unavailable: {exc}")
 
-        if "login" in page.url.lower() or "sign" in page.url.lower():
+        if "login" in current_url.lower() or "sign" in current_url.lower():
             browser.close()
             # Only alert once this has happened on two runs in a row (~10
             # minutes) - a single redirect is almost always a transient
