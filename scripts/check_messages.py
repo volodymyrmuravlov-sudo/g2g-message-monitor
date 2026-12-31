@@ -142,66 +142,65 @@ def github_update_secret(name: str, value: str) -> bool:
         return False
 
 
-def refresh_g2g_session(current_access_token: str, cookies: list[dict]) -> dict | None:
+REFRESH_ACCESS_JS = """
+async ([accessToken, userId, refreshToken, activeDeviceToken, longLivedToken]) => {
+    try {
+        const resp = await fetch('https://sls.g2g.com/user/refresh_access', {
+            method: 'POST',
+            headers: {
+                'Authorization': accessToken,
+                'Content-Type': 'application/json',
+            },
+            credentials: 'include',
+            body: JSON.stringify({
+                user_id: userId,
+                refresh_token: refreshToken,
+                active_device_token: activeDeviceToken,
+                long_lived_token: longLivedToken,
+            }),
+        });
+        const data = await resp.json().catch(() => null);
+        return {status: resp.status, data};
+    } catch (e) {
+        return {status: 0, error: String(e)};
+    }
+}
+"""
+
+
+def refresh_g2g_session(page, current_access_token: str) -> dict | None:
     """Call G2G's own token-refresh endpoint (the same one the site itself
     uses when an API call gets a 401) to get a fresh access_token and a
     rotated refresh_token, extending the session without ever needing a
-    manual cookie/localStorage re-export. Returns the new token payload, or
-    None if the refresh itself failed (caller falls back to the stored,
-    possibly-stale session)."""
+    manual cookie/localStorage re-export. Runs as a fetch() executed inside
+    the already-authenticated Playwright page (not Python's requests
+    library): G2G started rejecting plain server-side HTTP calls to this
+    endpoint with 440 even with matching headers and cookies attached by
+    hand, but the identical call made by real Chromium (correct TLS/JS
+    fingerprint, cookies attached automatically) still gets through.
+    Returns the new token payload, or None if the refresh itself failed
+    (caller falls back to the stored, possibly-stale session)."""
     session_raw = os.environ.get("G2G_SESSION_JSON")
     if not session_raw or not G2G_USER_ID:
         print("WARNING: G2G_SESSION_JSON/G2G_USER_ID not set, skipping session refresh")
         return None
     session = json.loads(session_raw)
-    # sls.g2g.com is same-site with www.g2g.com, so a real browser attaches
-    # every .g2g.com-scoped cookie (device id, session id, etc.) to this
-    # call automatically. Our plain requests.post doesn't do that on its
-    # own - forward them explicitly, since the endpoint started 440-ing
-    # bare token-only calls.
-    cookie_header = "; ".join(
-        f"{c['name']}={c['value']}" for c in cookies if c.get("domain", "").endswith("g2g.com")
-    )
 
     for attempt in range(3):
         try:
-            resp = requests.post(
-                "https://sls.g2g.com/user/refresh_access",
-                headers={
-                    "Authorization": current_access_token,
-                    "Content-Type": "application/json",
-                    "Origin": "https://www.g2g.com",
-                    "Referer": "https://www.g2g.com/",
-                    # G2G started rejecting this call (440) once it stopped
-                    # looking like a real browser request - requests' default
-                    # "python-requests/x.y" User-Agent plus the missing
-                    # Accept/Sec-Fetch/Sec-Ch-Ua headers below were enough to
-                    # get flagged, confirmed by diffing against a real
-                    # browser's DevTools Network tab for the same call.
-                    "Accept": "application/json, text/plain, */*",
-                    "Accept-Language": "ru,en-US;q=0.9,en;q=0.8,uk;q=0.7",
-                    "Sec-Ch-Ua": '"Google Chrome";v="159", "Not/A)Brand";v="8", "Chromium";v="159"',
-                    "Sec-Ch-Ua-Mobile": "?0",
-                    "Sec-Ch-Ua-Platform": '"Windows"',
-                    "Sec-Fetch-Dest": "empty",
-                    "Sec-Fetch-Mode": "cors",
-                    "Sec-Fetch-Site": "same-site",
-                    "User-Agent": (
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                        "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
-                    ),
-                    "Cookie": cookie_header,
-                },
-                json={
-                    "user_id": G2G_USER_ID,
-                    "refresh_token": session["refresh_token"],
-                    "active_device_token": session["active_device_token"],
-                    "long_lived_token": session["long_lived_token"],
-                },
-                timeout=15,
+            result = page.evaluate(
+                REFRESH_ACCESS_JS,
+                [
+                    current_access_token,
+                    G2G_USER_ID,
+                    session["refresh_token"],
+                    session["active_device_token"],
+                    session["long_lived_token"],
+                ],
             )
-            resp.raise_for_status()
-            payload = resp.json()["payload"]
+            if result.get("status") != 200:
+                raise RuntimeError(f"HTTP {result.get('status')}: {result.get('data') or result.get('error')}")
+            payload = result["data"]["payload"]
 
             new_session = {
                 "refresh_token": payload["refresh_token"],
@@ -347,13 +346,6 @@ def main() -> int:
     cookies = parse_cookie_editor_json(cookies_raw)
     local_storage = json.loads(local_storage_raw)
 
-    refreshed = refresh_g2g_session(local_storage.get("accessToken", ""), cookies)
-    if refreshed:
-        local_storage["accessToken"] = refreshed["access_token"]
-        print("DEBUG session refresh: success")
-    else:
-        print("DEBUG session refresh: failed, using stored session as-is")
-
     storage_state = build_storage_state(cookies, json.dumps(local_storage))
     state = load_state()
     known = set(state.get("known_fingerprints", []))
@@ -373,6 +365,16 @@ def main() -> int:
         page = context.new_page()
         page.goto(INBOX_URL, timeout=45000)
         page.wait_for_timeout(3000)
+
+        refreshed = refresh_g2g_session(page, local_storage.get("accessToken", ""))
+        if refreshed:
+            page.evaluate("(t) => localStorage.setItem('accessToken', t)", refreshed["access_token"])
+            print("DEBUG session refresh: success")
+            page.reload(timeout=45000)
+            page.wait_for_timeout(3000)
+        else:
+            print("DEBUG session refresh: failed, using stored session as-is")
+
         # When the stored session is actually invalid, G2G doesn't always
         # redirect immediately - it renders the chat shell first, then an
         # async auth check kicks in and navigates to /login a moment later.
