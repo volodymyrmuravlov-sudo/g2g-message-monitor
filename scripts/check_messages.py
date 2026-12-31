@@ -12,7 +12,6 @@ import hashlib
 import json
 import os
 import sys
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -28,7 +27,6 @@ INBOX_URL = os.environ.get("G2G_INBOX_URL", "https://www.g2g.com/chat/#/")
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 
-G2G_USER_ID = os.environ.get("G2G_USER_ID")
 GH_PAT_SECRETS = os.environ.get("GH_PAT_SECRETS")
 GITHUB_REPOSITORY = os.environ.get("GITHUB_REPOSITORY")  # "owner/repo", set by Actions
 
@@ -87,6 +85,17 @@ def parse_cookie_editor_json(raw: str) -> list[dict]:
     return cookies
 
 
+def load_cookies(raw: str) -> list[dict]:
+    """G2G_COOKIES_JSON holds either a manual Cookie-Editor export (has
+    "expirationDate") or a cookie list we persisted ourselves from a prior
+    run's context.storage_state() (already Playwright-native) - accept
+    either so a manual re-export always keeps working as a fallback."""
+    parsed = json.loads(raw)
+    if parsed and "expirationDate" in parsed[0]:
+        return parse_cookie_editor_json(raw)
+    return parsed
+
+
 def build_storage_state(cookies: list[dict], local_storage_raw: str) -> dict:
     """Combine Playwright cookies with a JSON.stringify(localStorage) dump into
     Playwright's native storage_state format, so the browser context looks
@@ -142,85 +151,40 @@ def github_update_secret(name: str, value: str) -> bool:
         return False
 
 
-REFRESH_ACCESS_JS = """
-async ([accessToken, userId, refreshToken, activeDeviceToken, longLivedToken]) => {
-    try {
-        const resp = await fetch('https://sls.g2g.com/user/refresh_access', {
-            method: 'POST',
-            headers: {
-                'Authorization': accessToken,
-                'Content-Type': 'application/json',
-            },
-            credentials: 'include',
-            body: JSON.stringify({
-                user_id: userId,
-                refresh_token: refreshToken,
-                active_device_token: activeDeviceToken,
-                long_lived_token: longLivedToken,
-            }),
-        });
-        const data = await resp.json().catch(() => null);
-        return {status: resp.status, data};
-    } catch (e) {
-        return {status: 0, error: String(e)};
-    }
-}
-"""
+def persist_refreshed_session(context, cookies: list[dict], local_storage: dict) -> None:
+    """After the page has loaded and settled, G2G's own frontend has already
+    done whatever session housekeeping it normally does for a long-lived
+    browser tab (including silently calling its own refresh_access when an
+    API call 401s on a stale accessToken) - we never call that endpoint
+    ourselves. Just harvest whatever state the real browser ended up with
+    and persist it back to the GitHub secrets, so the next run starts from
+    the freshest state instead of the original export. This is what keeps
+    the session alive long-term without ever touching the sensitive
+    endpoint directly (which G2G's bot protection rejects when called
+    out-of-band, even from the same automated browser)."""
+    try:
+        fresh = context.storage_state()
+    except Exception as exc:
+        print(f"WARNING: failed to read refreshed session state: {exc}")
+        return
 
+    fresh_cookies = fresh.get("cookies", [])
+    fresh_local_storage = {}
+    for origin in fresh.get("origins", []):
+        if origin.get("origin") == "https://www.g2g.com":
+            fresh_local_storage = {item["name"]: item["value"] for item in origin.get("localStorage", [])}
 
-def refresh_g2g_session(page, current_access_token: str) -> dict | None:
-    """Call G2G's own token-refresh endpoint (the same one the site itself
-    uses when an API call gets a 401) to get a fresh access_token and a
-    rotated refresh_token, extending the session without ever needing a
-    manual cookie/localStorage re-export. Runs as a fetch() executed inside
-    the already-authenticated Playwright page (not Python's requests
-    library): G2G started rejecting plain server-side HTTP calls to this
-    endpoint with 440 even with matching headers and cookies attached by
-    hand, but the identical call made by real Chromium (correct TLS/JS
-    fingerprint, cookies attached automatically) still gets through.
-    Returns the new token payload, or None if the refresh itself failed
-    (caller falls back to the stored, possibly-stale session)."""
-    session_raw = os.environ.get("G2G_SESSION_JSON")
-    if not session_raw or not G2G_USER_ID:
-        print("WARNING: G2G_SESSION_JSON/G2G_USER_ID not set, skipping session refresh")
-        return None
-    session = json.loads(session_raw)
+    new_access_token = fresh_local_storage.get("accessToken")
+    if new_access_token and new_access_token != local_storage.get("accessToken"):
+        if github_update_secret("G2G_LOCAL_STORAGE_JSON", json.dumps(fresh_local_storage)):
+            print("DEBUG: persisted refreshed accessToken")
 
-    for attempt in range(3):
-        try:
-            result = page.evaluate(
-                REFRESH_ACCESS_JS,
-                [
-                    current_access_token,
-                    G2G_USER_ID,
-                    session["refresh_token"],
-                    session["active_device_token"],
-                    session["long_lived_token"],
-                ],
-            )
-            if result.get("status") != 200:
-                raise RuntimeError(f"HTTP {result.get('status')}: {result.get('data') or result.get('error')}")
-            payload = result["data"]["payload"]
-
-            new_session = {
-                "refresh_token": payload["refresh_token"],
-                "active_device_token": payload["active_device_token"],
-                "long_lived_token": payload["long_lived_token"],
-            }
-            if new_session != session:
-                github_update_secret("G2G_SESSION_JSON", json.dumps(new_session))
-
-            return payload
-        except Exception as exc:
-            # G2G's refresh endpoint occasionally answers with a transient
-            # 429/5xx. Retrying a couple of times within the same run avoids
-            # falling back to the stale localStorage access token (which is
-            # always already expired) and firing a false "session expired"
-            # alert for what is really just a few seconds of rate limiting.
-            print(f"WARNING: G2G session refresh attempt {attempt + 1}/3 failed: {exc}")
-            if attempt < 2:
-                time.sleep(5)
-    return None
+    tracked_cookie_names = ("refresh_token", "active_device_token", "long_lived_token")
+    old_by_name = {c["name"]: c["value"] for c in cookies}
+    new_by_name = {c["name"]: c["value"] for c in fresh_cookies}
+    if any(new_by_name.get(n) != old_by_name.get(n) for n in tracked_cookie_names):
+        if github_update_secret("G2G_COOKIES_JSON", json.dumps(fresh_cookies)):
+            print("DEBUG: persisted rotated session cookies")
 
 
 def get_unread_counter(page) -> int | None:
@@ -343,7 +307,7 @@ def main() -> int:
         print("G2G_COOKIES_JSON / G2G_LOCAL_STORAGE_JSON secret is not set.", file=sys.stderr)
         return 1
 
-    cookies = parse_cookie_editor_json(cookies_raw)
+    cookies = load_cookies(cookies_raw)
     local_storage = json.loads(local_storage_raw)
 
     storage_state = build_storage_state(cookies, json.dumps(local_storage))
@@ -366,25 +330,19 @@ def main() -> int:
         page.goto(INBOX_URL, timeout=45000)
         page.wait_for_timeout(3000)
 
-        refreshed = refresh_g2g_session(page, local_storage.get("accessToken", ""))
-        if refreshed:
-            page.evaluate("(t) => localStorage.setItem('accessToken', t)", refreshed["access_token"])
-            print("DEBUG session refresh: success")
-            page.reload(timeout=45000)
-            page.wait_for_timeout(3000)
-        else:
-            print("DEBUG session refresh: failed, using stored session as-is")
-
         # When the stored session is actually invalid, G2G doesn't always
         # redirect immediately - it renders the chat shell first, then an
-        # async auth check kicks in and navigates to /login a moment later.
+        # async auth check kicks in and navigates to /login a moment later
+        # (or, if the accessToken just needs refreshing, the frontend's own
+        # code 401s on an init call and silently refreshes it on its own).
         # Give that a chance to finish before trusting page.url, and never
         # let a mid-navigation read (which blows up with "Execution context
         # was destroyed") crash the whole run before we get to alert.
         try:
-            page.wait_for_load_state("networkidle", timeout=10000)
+            page.wait_for_load_state("networkidle", timeout=15000)
         except Exception:
             pass
+        page.wait_for_timeout(2000)
 
         current_url = page.url
         print(f"DEBUG landed on: {current_url}")
@@ -412,6 +370,7 @@ def main() -> int:
             return 1
 
         state["consecutive_login_failures"] = 0
+        persist_refreshed_session(context, cookies, local_storage)
 
         counter = get_unread_counter(page)
         print(f"DEBUG chatUnread counter: {counter}")
