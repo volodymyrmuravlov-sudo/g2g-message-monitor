@@ -1,7 +1,9 @@
 {
   "known_fingerprints": [
     "68f773b4aa7b01c2793f3c87",
-    "951a98865e77ff5a45f1772e",
+    "9e5ad0908f3c3420a5c19d8d",
+    "c96eb3eb6bbfd0f37d1c922f",
+    "415bd631a1ec65ac157da105",
     "1e1084347c1f75528c5d06e8",
     "8b0c0efd85361cc1607ba1b4",
     "cd2ab396632d0cfb64d278fc",
@@ -99,11 +101,9 @@
     "e4700693a96cc217535d349a",
     "e03f45336a989f42890daaab",
     "463cbf4af380682177497c83",
-    "96b436e30256d4bd09d9ac48",
-    "f4280d3b0d26c2762d765e38",
-    "4d8041da5bcb2d1cb88d22a9"
+    "96b436e30256d4bd09d9ac48"
   ],
   "last_unread_counter": 0,
-  "last_checked_utc": "2026-12-31T12:33:29+00:00",
+  "last_checked_utc": "2026-12-31T16:59:02+00:00",
   "consecutive_login_failures": 0
 }
