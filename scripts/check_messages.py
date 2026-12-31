@@ -164,6 +164,24 @@ def refresh_g2g_session(current_access_token: str) -> dict | None:
                     "Content-Type": "application/json",
                     "Origin": "https://www.g2g.com",
                     "Referer": "https://www.g2g.com/",
+                    # G2G started rejecting this call (440) once it stopped
+                    # looking like a real browser request - requests' default
+                    # "python-requests/x.y" User-Agent plus the missing
+                    # Accept/Sec-Fetch/Sec-Ch-Ua headers below were enough to
+                    # get flagged, confirmed by diffing against a real
+                    # browser's DevTools Network tab for the same call.
+                    "Accept": "application/json, text/plain, */*",
+                    "Accept-Language": "ru,en-US;q=0.9,en;q=0.8,uk;q=0.7",
+                    "Sec-Ch-Ua": '"Google Chrome";v="159", "Not/A)Brand";v="8", "Chromium";v="159"',
+                    "Sec-Ch-Ua-Mobile": "?0",
+                    "Sec-Ch-Ua-Platform": '"Windows"',
+                    "Sec-Fetch-Dest": "empty",
+                    "Sec-Fetch-Mode": "cors",
+                    "Sec-Fetch-Site": "same-site",
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                        "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+                    ),
                 },
                 json={
                     "user_id": G2G_USER_ID,
