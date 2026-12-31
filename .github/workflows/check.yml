@@ -1,8 +1,14 @@
 name: G2G message check
 
 on:
+  # The script itself now runs a long-lived watch session (one Playwright
+  # page left open for hours, polling internally) rather than a quick
+  # one-shot check, so this is just an infrequent safety-net restart in
+  # case a session ends early or crashes - not the main trigger. The main
+  # trigger is cron-job.org calling workflow_dispatch roughly every time a
+  # session is expected to wrap up (see README).
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "0 */6 * * *"
   workflow_dispatch: {}
 
 permissions:
@@ -27,6 +33,14 @@ jobs:
           pip install -r requirements.txt
           playwright install --with-deps chromium
 
+      - name: Configure git identity
+        # The script now commits+pushes state.json itself, periodically,
+        # during the (multi-hour) watch session - not only in the final
+        # step below - so git needs to be configured before it runs.
+        run: |
+          git config user.name "g2g-monitor-bot"
+          git config user.email "actions@users.noreply.github.com"
+
       - name: Check G2G messages
         env:
           G2G_COOKIES_JSON: ${{ secrets.G2G_COOKIES_JSON }}
@@ -38,9 +52,10 @@ jobs:
         run: python scripts/check_messages.py
 
       - name: Commit state
+        # Safety net only - the script above already commits+pushes
+        # periodically during the watch session, so this normally has
+        # nothing left to do.
         run: |
-          git config user.name "g2g-monitor-bot"
-          git config user.email "actions@users.noreply.github.com"
           git add state.json
           if git diff --staged --quiet; then
             echo "No state change"
